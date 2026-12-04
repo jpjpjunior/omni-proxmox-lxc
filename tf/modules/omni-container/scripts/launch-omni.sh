@@ -1,85 +1,108 @@
 #!/bin/bash
-set -e
+set -euo pipefail
 
-OMNI_BIN="/root/omni"
-CERT_DIR="/root/certs"
-OMNI_ASC="/root/omni.asc"
-LOG_FILE="/root/omni.log"
+ENV_FILE="/etc/omni/omni.env"
+OMNI_BIN="/usr/local/bin/omni"
+OMNICTL_BIN="/usr/local/bin/omnictl"
+CERT_DIR="/etc/omni/certs"
+OMNI_ASC="/var/lib/omni/omni.asc"
 SERVICE_FILE="/etc/systemd/system/omni.service"
 
-cd /root
+# shellcheck disable=SC1090
+source "$ENV_FILE"
 
-rm -rf $OMNI_BIN
+if [ ! -f "${CERT_DIR}/chain.crt" ] || [ ! -f "${CERT_DIR}/tls.key" ]; then
+  echo "Missing ${CERT_DIR}/chain.crt or ${CERT_DIR}/tls.key" >&2
+  exit 1
+fi
 
-wget -q "https://github.com/siderolabs/omni/releases/download/v${OMNI_VERSION}/omni-${OMNI_TARGET_PLATFORM}-${OMNI_ARCH}" -O "$OMNI_BIN"
-chmod +x "$OMNI_BIN"
+if [ ! -c /dev/net/tun ]; then
+  echo "/dev/net/tun is missing inside LXC container" >&2
+  exit 1
+fi
 
-mkdir -p /root/omnictl
+if systemctl is-active --quiet omni; then
+  systemctl stop omni
+fi
 
-# Create systemd service file
-cat > $SERVICE_FILE << EOF
+BASE_URL="https://github.com/siderolabs/omni/releases/download/v${OMNI_VERSION}"
+
+echo "Downloading Omni v${OMNI_VERSION}..."
+curl -fsSL "${BASE_URL}/omni-${OMNI_TARGET_PLATFORM}-${OMNI_ARCH}" -o "${OMNI_BIN}.tmp"
+chmod 755 "${OMNI_BIN}.tmp"
+mv "${OMNI_BIN}.tmp" "$OMNI_BIN"
+
+echo "Downloading omnictl v${OMNI_VERSION}..."
+curl -fsSL "${BASE_URL}/omnictl-${OMNI_TARGET_PLATFORM}-${OMNI_ARCH}" -o "${OMNICTL_BIN}.tmp"
+chmod 755 "${OMNICTL_BIN}.tmp"
+mv "${OMNICTL_BIN}.tmp" "$OMNICTL_BIN"
+
+AUTH_ARGS=""
+if [ "$OMNI_AUTH_TYPE" = "auth0" ]; then
+  AUTH_ARGS="--auth-auth0-enabled=true \\
+  --auth-auth0-domain=${OMNI_AUTH0_DOMAIN} \\
+  --auth-auth0-client-id=${OMNI_AUTH0_CLIENT_ID}"
+else
+  AUTH_ARGS="--auth-auth0-enabled=false \\
+  --auth-oidc-enabled=true \\
+  --auth-oidc-provider-url=${OMNI_OIDC_PROVIDER_URL} \\
+  --auth-oidc-client-id=${OMNI_OIDC_CLIENT_ID} \\
+  --auth-oidc-scopes=openid \\
+  --auth-oidc-scopes=profile \\
+  --auth-oidc-scopes=email"
+fi
+
+cat > "$SERVICE_FILE" <<EOF
 [Unit]
-Description=Omni Service
-After=network.target
+Description=Sidero Labs Omni
+After=network-online.target
+Wants=network-online.target
 StartLimitIntervalSec=300
 StartLimitBurst=5
 
 [Service]
 Type=simple
 User=root
-WorkingDirectory=/root
-Environment=OMNI_VERSION=${OMNI_VERSION}
-Environment=OMNI_TARGET_PLATFORM=${OMNI_TARGET_PLATFORM}
-Environment=OMNI_ARCH=${OMNI_ARCH}
-Environment=OMNI_NAME=${OMNI_NAME}
-Environment=OMNI_API_URL=${OMNI_API_URL}
-Environment=OMNI_WG_ADDR=${OMNI_WG_ADDR}
-Environment=OMNI_AUTH0_DOMAIN=${OMNI_AUTH0_DOMAIN}
-Environment=OMNI_AUTH0_CLIENT_ID=${OMNI_AUTH0_CLIENT_ID}
-Environment=OMNI_INITIAL_USERS=${OMNI_INITIAL_USERS}
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-ExecStartPre=/bin/bash -c 'echo "Starting Omni service with environment:" >> ${LOG_FILE}'
-ExecStartPre=/bin/bash -c 'env | grep OMNI_ >> ${LOG_FILE}'
-ExecStart=/bin/bash -c 'echo "Executing Omni binary..." >> ${LOG_FILE} && \
-  $OMNI_BIN \
-  --account-id=$(uuidgen) \
-  --name=onprem-omni \
-  --cert=${CERT_DIR}/chain.crt \
-  --key=${CERT_DIR}/tls.key \
-  --machine-api-cert=${CERT_DIR}/chain.crt \
-  --machine-api-key=${CERT_DIR}/tls.key  \
-  --private-key-source=file://${OMNI_ASC} \
-  --event-sink-port=8091 \
-  --bind-addr=0.0.0.0:443 \
-  --machine-api-bind-addr=0.0.0.0:8090 \
-  --k8s-proxy-bind-addr=0.0.0.0:8100 \
-  --advertised-api-url=${OMNI_API_URL} \
-  --siderolink-api-advertised-url=${OMNI_API_URL}:8090 \
-  --siderolink-wireguard-advertised-addr=${OMNI_WG_ADDR}:50180 \
-  --advertised-kubernetes-proxy-url=${OMNI_API_URL}:8100/ \
-  --auth-auth0-enabled=true \
-  --auth-auth0-domain=${OMNI_AUTH0_DOMAIN} \
-  --auth-auth0-client-id=${OMNI_AUTH0_CLIENT_ID} \
-  --initial-users=${OMNI_INITIAL_USERS} 2>&1 | tee -a ${LOG_FILE}'
-TimeoutStartSec=300
+WorkingDirectory=/var/lib/omni
+EnvironmentFile=${ENV_FILE}
+ExecStart=${OMNI_BIN} \\
+  --account-id=${OMNI_ACCOUNT_ID} \\
+  --name=${OMNI_NAME} \\
+  --cert=${CERT_DIR}/chain.crt \\
+  --key=${CERT_DIR}/tls.key \\
+  --machine-api-cert=${CERT_DIR}/chain.crt \\
+  --machine-api-key=${CERT_DIR}/tls.key \\
+  --private-key-source=file://${OMNI_ASC} \\
+  --etcd-embedded-db-path=/var/lib/omni/etcd/ \\
+  --sqlite-storage-path=/var/lib/omni/sqlite/omni.db \\
+  --event-sink-port=8091 \\
+  --bind-addr=0.0.0.0:443 \\
+  --machine-api-bind-addr=0.0.0.0:8090 \\
+  --k8s-proxy-bind-addr=0.0.0.0:8100 \\
+  --advertised-api-url=${OMNI_API_URL} \\
+  --machine-api-advertised-url=${OMNI_API_URL}:8090 \\
+  --siderolink-wireguard-advertised-addr=${OMNI_WG_ADDR}:50180 \\
+  --advertised-kubernetes-proxy-url=${OMNI_API_URL}:8100/ \\
+  --initial-users=${OMNI_INITIAL_USERS} \\
+  "--eula-accept-name=${OMNI_EULA_NAME}" \\
+  --eula-accept-email=${OMNI_EULA_EMAIL} \\
+  ${AUTH_ARGS}
 Restart=always
 RestartSec=10
-StandardOutput=append:${LOG_FILE}
-StandardError=append:${LOG_FILE}
 
 [Install]
 WantedBy=multi-user.target
 EOF
 
-# Reload systemd and enable/start the service
 systemctl daemon-reload
 systemctl enable omni
-systemctl start omni
+systemctl restart omni
 
-echo "Omni service has been installed and started"
-sleep 3
+sleep 5
 if ! systemctl is-active --quiet omni; then
-    echo "⚠️ Omni service failed to start. Check ${LOG_FILE} for details."
-    cat ${LOG_FILE}
-    exit 1
+  echo "Omni service failed to start. Recent logs:" >&2
+  journalctl -u omni -n 50 --no-pager >&2
+  exit 1
 fi
+
+echo "Omni v${OMNI_VERSION} is running."

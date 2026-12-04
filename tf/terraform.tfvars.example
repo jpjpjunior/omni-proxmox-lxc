@@ -1,0 +1,39 @@
+proxmox = {
+  ip                    = "192.168.1.10"
+  node_name             = "pve"
+  api_token             = "root@pam!terraform=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+  root_password         = "your-proxmox-root-password"
+  template_datastore_id = "local"
+}
+
+container = {
+  vm_id             = 200
+  hostname          = "omni"
+  cpu_cores         = 2
+  memory_mb         = 4096
+  disk_datastore_id = "local-lvm"
+  disk_size_gb      = 20
+  ipv4_cidr         = "192.168.1.50/24"
+  ipv4_gateway      = "192.168.1.1"
+  network_bridge    = "vmbr0"
+  network_firewall  = false
+}
+
+omni_config = {
+  version           = "1.14.1"
+  name              = "onprem-omni"
+  api_url           = "https://omni.example.com"
+  initial_users     = "admin@example.com"
+  eula_accept_name  = "Your Name"
+  eula_accept_email = "admin@example.com"
+
+  # Option A: OIDC (recommended)
+  auth_type          = "oidc"
+  oidc_provider_url  = "https://auth.example.com/application/o/omni/"
+  oidc_client_id     = "your-oidc-client-id"
+  oidc_client_secret = "your-oidc-client-secret"
+
+  # Option B: Auth0 (set auth_type = "auth0" and fill these in instead)
+  # auth0_domain    = "your-tenant.us.auth0.com"
+  # auth0_client_id = "your-auth0-client-id"
+}

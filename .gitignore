@@ -1,8 +1,8 @@
-.idea
-.terraform
-terraform.tfstate
-terraform.tfstate.backup
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+!*.tfvars.example
 .terraform.lock.hcl
-chain.crt
-tls.crt
-tls.key
+tf/modules/omni-container/certs/*
+!tf/modules/omni-container/certs/.gitkeep

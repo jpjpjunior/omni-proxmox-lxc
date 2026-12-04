@@ -1,27 +1,101 @@
 locals {
-  certs_path             = "${path.module}/certs"
-  cert_files             = fileset(local.certs_path, "*")
+  certs_path = "${path.module}/certs"
+  cert_files = toset([
+    for f in fileset(local.certs_path, "*") : f
+    if !contains([".gitkeep", "README.md"], f)
+  ])
   generate_etcd_gpg_path = "${path.module}/scripts/generate-etcd-gpg.sh"
   update_pm_script_path  = "${path.module}/scripts/update_pm_container_config.sh"
   launch_omni_script     = "${path.module}/scripts/launch-omni.sh"
+
+  container_ip = split("/", var.container.ipv4_cidr)[0]
+  api_url      = trimsuffix(var.omni_config.api_url, "/")
+
+  template_file_id = (
+    var.container.existing_template_file_id != ""
+    ? var.container.existing_template_file_id
+    : proxmox_download_file.ubuntu_lxc_img[0].id
+  )
+
+  omni_env_content = join("\n", compact([
+    "OMNI_VERSION=${var.omni_config.version}",
+    "OMNI_TARGET_PLATFORM=${var.omni_config.target_platform}",
+    "OMNI_ARCH=${var.omni_config.arch}",
+    "OMNI_ACCOUNT_ID=${random_uuid.omni_account_id.result}",
+    "OMNI_NAME=${var.omni_config.name}",
+    "OMNI_API_URL=${local.api_url}",
+    "OMNI_WG_ADDR=${local.container_ip}",
+    "OMNI_INITIAL_USERS=${var.omni_config.initial_users}",
+    "OMNI_EULA_NAME=\"${var.omni_config.eula_accept_name}\"",
+    "OMNI_EULA_EMAIL=${var.omni_config.eula_accept_email}",
+    "OMNI_AUTH_TYPE=${var.omni_config.auth_type}",
+    "OMNI_AUTH0_DOMAIN=${var.omni_config.auth0_domain}",
+    "OMNI_AUTH0_CLIENT_ID=${var.omni_config.auth0_client_id}",
+    "OMNI_OIDC_PROVIDER_URL=${var.omni_config.oidc_provider_url}",
+    "OMNI_OIDC_CLIENT_ID=${var.omni_config.oidc_client_id}",
+    var.omni_config.oidc_client_secret != "" ? "OMNI_AUTH_OIDC_CLIENT_SECRET=${var.omni_config.oidc_client_secret}" : "",
+  ]))
 }
+
+resource "random_uuid" "omni_account_id" {}
+
+resource "random_password" "ubuntu_container_password" {
+  length           = 20
+  override_special = "_%@"
+  special          = true
+}
+
+resource "tls_private_key" "ubuntu_container_key" {
+  algorithm = "RSA"
+  rsa_bits  = 4096
+}
+
+resource "proxmox_download_file" "ubuntu_lxc_img" {
+  count = var.container.existing_template_file_id == "" ? 1 : 0
+
+  content_type = "vztmpl"
+  datastore_id = var.proxmox.template_datastore_id
+  node_name    = var.proxmox.node_name
+  url          = var.container.template_download_url
+}
+
 resource "proxmox_virtual_environment_container" "omni_container" {
-  node_name = "proxmox"
-  vm_id     = 100
+  node_name    = var.proxmox.node_name
+  vm_id        = var.container.vm_id
+  unprivileged = false
+
+  features {
+    nesting = true
+  }
+
+  cpu {
+    cores = var.container.cpu_cores
+  }
+
+  memory {
+    dedicated = var.container.memory_mb
+    swap      = var.container.swap_mb
+  }
 
   operating_system {
-    template_file_id = proxmox_virtual_environment_download_file.ubuntu_24_10_lxc_img.id
+    template_file_id = local.template_file_id
     type             = "ubuntu"
   }
 
   initialization {
-    hostname = "omni-container"
+    hostname = var.container.hostname
+
+    dns {
+      servers = var.container.dns_servers
+    }
+
     ip_config {
       ipv4 {
-        address = var.ipv4_cidr
-        gateway = var.ipv4_gateway
+        address = var.container.ipv4_cidr
+        gateway = var.container.ipv4_gateway
       }
     }
+
     user_account {
       keys = [
         trimspace(tls_private_key.ubuntu_container_key.public_key_openssh)
@@ -31,64 +105,105 @@ resource "proxmox_virtual_environment_container" "omni_container" {
   }
 
   disk {
-    datastore_id = var.disk_config.datastore_id
-    size         = var.disk_config.size
+    datastore_id = var.container.disk_datastore_id
+    size         = var.container.disk_size_gb
   }
 
   network_interface {
     name     = "eth0"
-    bridge   = "vmbr0"
+    bridge   = var.container.network_bridge
     enabled  = true
-    firewall = true
+    firewall = var.container.network_firewall
   }
 }
 
-resource "proxmox_virtual_environment_download_file" "ubuntu_24_10_lxc_img" {
-  content_type       = "vztmpl"
-  datastore_id       = "local"
-  node_name          = "proxmox"
-  url                = "https://cloud-images.ubuntu.com/releases/oracular/release-20250305/ubuntu-24.10-server-cloudimg-amd64-root.tar.xz"
-  checksum           = "eae36ea406a780d8bd228fa6337736a0a1e70a2a9c726ccbfde609541d06123f"
-  checksum_algorithm = "sha256"
-}
+resource "terraform_data" "update_proxmox_container_config" {
+  triggers_replace = [
+    proxmox_virtual_environment_container.omni_container.id,
+    filesha256(local.update_pm_script_path),
+  ]
 
-resource "null_resource" "create_cert_dir" {
-  provisioner "remote-exec" {
-    inline = ["mkdir -p /root/certs"]
+  provisioner "file" {
+    source      = local.update_pm_script_path
+    destination = "/tmp/update_pm_container_${var.container.vm_id}.sh"
 
     connection {
-      type        = "ssh"
-      user        = "root"
-      private_key = tls_private_key.ubuntu_container_key.private_key_pem
-      host        = split("/", proxmox_virtual_environment_container.omni_container.initialization[0].ip_config[0].ipv4[0].address)[0]
+      type     = "ssh"
+      user     = var.proxmox.ssh_username
+      host     = var.proxmox.ip
+      password = var.proxmox.root_password
+    }
+  }
+
+  provisioner "remote-exec" {
+    inline = [
+      "chmod +x /tmp/update_pm_container_${var.container.vm_id}.sh",
+      "VM_ID=${var.container.vm_id} /tmp/update_pm_container_${var.container.vm_id}.sh",
+      "rm -f /tmp/update_pm_container_${var.container.vm_id}.sh",
+    ]
+
+    connection {
+      type     = "ssh"
+      user     = var.proxmox.ssh_username
+      host     = var.proxmox.ip
+      password = var.proxmox.root_password
     }
   }
 
   depends_on = [proxmox_virtual_environment_container.omni_container]
 }
 
-resource "null_resource" "upload_certs" {
-  for_each = { for file in local.cert_files : file => file }
+resource "terraform_data" "prepare_container" {
+  triggers_replace = [
+    proxmox_virtual_environment_container.omni_container.id,
+  ]
 
-  provisioner "file" {
-    source      = "${local.certs_path}/${each.value}"
-    destination = "/root/certs/${each.value}"
+  provisioner "remote-exec" {
+    inline = [
+      "mkdir -p /etc/omni/certs /var/lib/omni/etcd /var/lib/omni/sqlite",
+      "apt-get update -qq",
+      "DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl gnupg ca-certificates",
+    ]
 
     connection {
       type        = "ssh"
       user        = "root"
       private_key = tls_private_key.ubuntu_container_key.private_key_pem
-      host        = split("/", proxmox_virtual_environment_container.omni_container.initialization[0].ip_config[0].ipv4[0].address)[0]
+      host        = local.container_ip
     }
   }
 
-  depends_on = [null_resource.create_cert_dir]
+  depends_on = [terraform_data.update_proxmox_container_config]
 }
 
-resource "null_resource" "etcd_encryption_key_generate" {
-  triggers = {
-    script = filesha256(local.generate_etcd_gpg_path)
+resource "terraform_data" "upload_certs" {
+  for_each = local.cert_files
+
+  triggers_replace = [
+    proxmox_virtual_environment_container.omni_container.id,
+    filesha256("${local.certs_path}/${each.value}"),
+  ]
+
+  provisioner "file" {
+    source      = "${local.certs_path}/${each.value}"
+    destination = "/etc/omni/certs/${each.value}"
+
+    connection {
+      type        = "ssh"
+      user        = "root"
+      private_key = tls_private_key.ubuntu_container_key.private_key_pem
+      host        = local.container_ip
+    }
   }
+
+  depends_on = [terraform_data.prepare_container]
+}
+
+resource "terraform_data" "etcd_encryption_key_generate" {
+  triggers_replace = [
+    proxmox_virtual_environment_container.omni_container.id,
+    filesha256(local.generate_etcd_gpg_path),
+  ]
 
   provisioner "remote-exec" {
     script = local.generate_etcd_gpg_path
@@ -97,84 +212,62 @@ resource "null_resource" "etcd_encryption_key_generate" {
       type        = "ssh"
       user        = "root"
       private_key = tls_private_key.ubuntu_container_key.private_key_pem
-      host        = split("/", proxmox_virtual_environment_container.omni_container.initialization[0].ip_config[0].ipv4[0].address)[0]
+      host        = local.container_ip
     }
   }
 
-  depends_on = [proxmox_virtual_environment_container.omni_container]
+  depends_on = [terraform_data.prepare_container]
 }
 
-resource "null_resource" "update_proxmox_container_config" {
-  triggers = {
-    script = filesha256(local.update_pm_script_path)
-  }
-
-  provisioner "remote-exec" {
-    script = local.update_pm_script_path
-
-    connection {
-      type     = "ssh"
-      user     = "root"
-      host     = var.proxmox_ip
-      password = var.proxmox_root_password ## TODO: do not use password
-    }
-  }
-
-  depends_on = [proxmox_virtual_environment_container.omni_container]
-}
-
-resource "null_resource" "launch_omni" {
-  triggers = {
-    script       = filesha256(local.launch_omni_script)
-    omni_version = var.omni_config.version
-  }
+resource "terraform_data" "launch_omni" {
+  triggers_replace = [
+    proxmox_virtual_environment_container.omni_container.id,
+    filesha256(local.launch_omni_script),
+    sha256(local.omni_env_content),
+    join(",", [for f in sort(tolist(local.cert_files)) : filesha256("${local.certs_path}/${f}")]),
+  ]
 
   provisioner "file" {
-    source      = local.launch_omni_script
-    destination = "/root/launch-omni.sh"
+    content     = "${local.omni_env_content}\n"
+    destination = "/etc/omni/omni.env"
 
     connection {
       type        = "ssh"
       user        = "root"
       private_key = tls_private_key.ubuntu_container_key.private_key_pem
-      host        = split("/", proxmox_virtual_environment_container.omni_container.initialization[0].ip_config[0].ipv4[0].address)[0]
+      host        = local.container_ip
+    }
+  }
+
+  provisioner "file" {
+    source      = local.launch_omni_script
+    destination = "/usr/local/bin/launch-omni.sh"
+
+    connection {
+      type        = "ssh"
+      user        = "root"
+      private_key = tls_private_key.ubuntu_container_key.private_key_pem
+      host        = local.container_ip
     }
   }
 
   provisioner "remote-exec" {
     inline = [
-      "chmod +x /root/launch-omni.sh",
-      "export OMNI_VERSION=${self.triggers.omni_version}",
-      "export OMNI_TARGET_PLATFORM=${var.omni_config.target_platform}",
-      "export OMNI_ARCH=${var.omni_config.arch}",
-      "export OMNI_NAME=${var.omni_config.name}",
-      "export OMNI_API_URL=${var.omni_config.api_url}",
-      "export OMNI_WG_ADDR=${split("/", proxmox_virtual_environment_container.omni_container.initialization[0].ip_config[0].ipv4[0].address)[0]}",
-      "export OMNI_AUTH0_DOMAIN=${var.omni_config.auth0_domain}",
-      "export OMNI_AUTH0_CLIENT_ID=${var.omni_config.auth0_client_id}",
-      "export OMNI_INITIAL_USERS=${var.omni_config.initial_users}",
-      "/root/launch-omni.sh"
+      "chmod 600 /etc/omni/omni.env",
+      "chmod 755 /usr/local/bin/launch-omni.sh",
+      "/usr/local/bin/launch-omni.sh",
     ]
 
     connection {
       type        = "ssh"
       user        = "root"
       private_key = tls_private_key.ubuntu_container_key.private_key_pem
-      host        = split("/", proxmox_virtual_environment_container.omni_container.initialization[0].ip_config[0].ipv4[0].address)[0]
+      host        = local.container_ip
     }
   }
 
-  depends_on = [proxmox_virtual_environment_container.omni_container]
-}
-
-
-resource "random_password" "ubuntu_container_password" {
-  length           = 16
-  override_special = "_%@"
-  special          = true
-}
-
-resource "tls_private_key" "ubuntu_container_key" {
-  algorithm = "RSA"
-  rsa_bits  = 2048
+  depends_on = [
+    terraform_data.upload_certs,
+    terraform_data.etcd_encryption_key_generate,
+  ]
 }
