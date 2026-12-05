@@ -2,8 +2,9 @@ proxmox = {
   ip                    = "192.168.1.10"
   node_name             = "pve"
   api_token             = "root@pam!terraform=xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-  root_password         = "your-proxmox-root-password"
+  root_password         = "your-proxmox-root-password" # required unless ssh_use_agent = true
   template_datastore_id = "local"
+  # ssh_use_agent = true # use your local SSH agent instead of root_password
 }
 
 container = {
@@ -17,6 +18,8 @@ container = {
   ipv4_gateway      = "192.168.1.1"
   network_bridge    = "vmbr0"
   network_firewall  = false
+  # dns_servers = ["192.168.1.1"] # omit to inherit the Proxmox host's resolvers
+  # existing_template_file_id = "local:vztmpl/ubuntu-24.04-server-cloudimg-amd64-root.tar.xz" # skip the download
 }
 
 omni_config = {
@@ -34,6 +37,7 @@ omni_config = {
   oidc_client_secret = "your-oidc-client-secret"
 
   # Option B: Auth0 (set auth_type = "auth0" and fill these in instead)
+  # auth_type       = "auth0"
   # auth0_domain    = "your-tenant.us.auth0.com"
   # auth0_client_id = "your-auth0-client-id"
 }

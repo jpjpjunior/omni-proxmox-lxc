@@ -17,24 +17,29 @@ locals {
     : proxmox_download_file.ubuntu_lxc_img[0].id
   )
 
-  omni_env_content = join("\n", compact([
-    "OMNI_VERSION=${var.omni_config.version}",
-    "OMNI_TARGET_PLATFORM=${var.omni_config.target_platform}",
-    "OMNI_ARCH=${var.omni_config.arch}",
-    "OMNI_ACCOUNT_ID=${random_uuid.omni_account_id.result}",
-    "OMNI_NAME=${var.omni_config.name}",
-    "OMNI_API_URL=${local.api_url}",
-    "OMNI_WG_ADDR=${local.container_ip}",
-    "OMNI_INITIAL_USERS=${var.omni_config.initial_users}",
-    "OMNI_EULA_NAME=\"${var.omni_config.eula_accept_name}\"",
-    "OMNI_EULA_EMAIL=${var.omni_config.eula_accept_email}",
-    "OMNI_AUTH_TYPE=${var.omni_config.auth_type}",
-    "OMNI_AUTH0_DOMAIN=${var.omni_config.auth0_domain}",
-    "OMNI_AUTH0_CLIENT_ID=${var.omni_config.auth0_client_id}",
-    "OMNI_OIDC_PROVIDER_URL=${var.omni_config.oidc_provider_url}",
-    "OMNI_OIDC_CLIENT_ID=${var.omni_config.oidc_client_id}",
-    var.omni_config.oidc_client_secret != "" ? "OMNI_AUTH_OIDC_CLIENT_SECRET=${var.omni_config.oidc_client_secret}" : "",
-  ]))
+  # Every value is written single-quoted with '\'' escaping so the file is safe
+  # to `source` in launch-omni.sh and is parsed correctly by systemd's
+  # EnvironmentFile (quotes are stripped by both).
+  omni_env_content = join("\n", compact(flatten([
+    for k, v in {
+      OMNI_VERSION                 = var.omni_config.version
+      OMNI_TARGET_PLATFORM         = var.omni_config.target_platform
+      OMNI_ARCH                    = var.omni_config.arch
+      OMNI_ACCOUNT_ID              = random_uuid.omni_account_id.result
+      OMNI_NAME                    = var.omni_config.name
+      OMNI_API_URL                 = local.api_url
+      OMNI_WG_ADDR                 = local.container_ip
+      OMNI_INITIAL_USERS           = var.omni_config.initial_users
+      OMNI_EULA_NAME               = var.omni_config.eula_accept_name
+      OMNI_EULA_EMAIL              = var.omni_config.eula_accept_email
+      OMNI_AUTH_TYPE               = var.omni_config.auth_type
+      OMNI_AUTH0_DOMAIN            = var.omni_config.auth0_domain
+      OMNI_AUTH0_CLIENT_ID         = var.omni_config.auth0_client_id
+      OMNI_OIDC_PROVIDER_URL       = var.omni_config.oidc_provider_url
+      OMNI_OIDC_CLIENT_ID          = var.omni_config.oidc_client_id
+      OMNI_AUTH_OIDC_CLIENT_SECRET = var.omni_config.oidc_client_secret
+    } : v != "" ? ["${k}='${replace(v, "'", "'\\''")}'"] : []
+  ])))
 }
 
 resource "random_uuid" "omni_account_id" {}
@@ -53,10 +58,12 @@ resource "tls_private_key" "ubuntu_container_key" {
 resource "proxmox_download_file" "ubuntu_lxc_img" {
   count = var.container.existing_template_file_id == "" ? 1 : 0
 
-  content_type = "vztmpl"
-  datastore_id = var.proxmox.template_datastore_id
-  node_name    = var.proxmox.node_name
-  url          = var.container.template_download_url
+  content_type       = "vztmpl"
+  datastore_id       = var.proxmox.template_datastore_id
+  node_name          = var.proxmox.node_name
+  url                = var.container.template_download_url
+  checksum           = var.container.template_checksum
+  checksum_algorithm = var.container.template_checksum_algorithm
 }
 
 resource "proxmox_virtual_environment_container" "omni_container" {
@@ -64,9 +71,12 @@ resource "proxmox_virtual_environment_container" "omni_container" {
   vm_id        = var.container.vm_id
   unprivileged = false
 
-  features {
-    nesting = true
-  }
+  # NOTE: no "features" block here on purpose. Proxmox only lets the real
+  # root@pam login (not API tokens) set feature flags on privileged
+  # containers, so passing features { nesting = true } fails the API call
+  # with a 403. Nesting is enabled via the root-SSH script below
+  # (update_pm_container_config.sh), like the other privileged-only
+  # config lines, and applied with a reboot.
 
   cpu {
     cores = var.container.cpu_cores
@@ -85,8 +95,13 @@ resource "proxmox_virtual_environment_container" "omni_container" {
   initialization {
     hostname = var.container.hostname
 
-    dns {
-      servers = var.container.dns_servers
+    # Omitted when dns_servers is null, so the container inherits the
+    # Proxmox host's resolvers instead of hardcoded ones.
+    dynamic "dns" {
+      for_each = var.container.dns_servers != null ? [var.container.dns_servers] : []
+      content {
+        servers = dns.value
+      }
     }
 
     ip_config {
@@ -131,7 +146,8 @@ resource "terraform_data" "update_proxmox_container_config" {
       type     = "ssh"
       user     = var.proxmox.ssh_username
       host     = var.proxmox.ip
-      password = var.proxmox.root_password
+      agent    = var.proxmox.ssh_use_agent
+      password = var.proxmox.ssh_use_agent ? null : var.proxmox.root_password
     }
   }
 
@@ -146,7 +162,8 @@ resource "terraform_data" "update_proxmox_container_config" {
       type     = "ssh"
       user     = var.proxmox.ssh_username
       host     = var.proxmox.ip
-      password = var.proxmox.root_password
+      agent    = var.proxmox.ssh_use_agent
+      password = var.proxmox.ssh_use_agent ? null : var.proxmox.root_password
     }
   }
 

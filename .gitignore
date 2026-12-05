@@ -3,6 +3,5 @@
 *.tfstate.*
 *.tfvars
 !*.tfvars.example
-.terraform.lock.hcl
 tf/modules/omni-container/certs/*
 !tf/modules/omni-container/certs/.gitkeep
