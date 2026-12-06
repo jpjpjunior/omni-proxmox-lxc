@@ -40,6 +40,7 @@ variable "container" {
     network_firewall          = optional(bool, false)
     firewall_enabled          = optional(bool, true) # in-container nftables firewall (table omni_fw)
     firewall_trusted_cidrs    = optional(list(string), ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]) # IPv4 CIDRs allowed to reach SSH + Omni ports
+    unprivileged              = optional(bool, false) # EXPERIMENTAL: force-new; see the README before enabling
     existing_template_file_id = optional(string, "")
     template_download_url     = optional(string, "https://cloud-images.ubuntu.com/releases/noble/release-20261017/ubuntu-24.04-server-cloudimg-amd64-root.tar.xz")
     template_checksum         = optional(string, "ec6972af8ea2bd05c55299d204e5ae3f91769b84cfaec7395639d236a39f9a03")

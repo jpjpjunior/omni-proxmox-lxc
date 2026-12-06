@@ -23,6 +23,7 @@ container = {
   # reachable from these IPv4 CIDRs. Narrow it to your actual lab subnet.
   firewall_enabled        = true
   firewall_trusted_cidrs  = ["192.168.1.0/24"]
+  # unprivileged = false # EXPERIMENTAL: run the container unprivileged (see README). Force-new.
   # dns_servers = ["192.168.1.1"] # omit to inherit the Proxmox host's resolvers
   # existing_template_file_id = "local:vztmpl/ubuntu-24.04-server-cloudimg-amd64-root.tar.xz" # skip the download
 }

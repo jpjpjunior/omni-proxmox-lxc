@@ -38,9 +38,21 @@ locals {
       OMNI_AUTH0_CLIENT_ID         = var.omni_config.auth0_client_id
       OMNI_OIDC_PROVIDER_URL       = var.omni_config.oidc_provider_url
       OMNI_OIDC_CLIENT_ID          = var.omni_config.oidc_client_id
-      OMNI_AUTH_OIDC_CLIENT_SECRET = var.omni_config.oidc_client_secret
     } : v != "" ? ["${k}='${replace(v, "'", "'\\''")}'"] : []
   ])))
+
+  # The OIDC client secret must NOT live in omni.env: systemd < v256
+  # (Proxmox VE 8 ships 252) does not parse single quotes in
+  # EnvironmentFile, so the bash single-quoting above would deliver the
+  # quotes into the secret. It is written to a systemd-only file with
+  # systemd double-quote escaping (backslashes first, then quotes —
+  # reversing the order would corrupt the value), and consumed via
+  # EnvironmentFile=-/etc/omni/secret.env in the omni unit.
+  omni_secret_env_content = (
+    var.omni_config.oidc_client_secret != ""
+    ? "OMNI_AUTH_OIDC_CLIENT_SECRET=\"${replace(replace(var.omni_config.oidc_client_secret, "\\", "\\\\"), "\"", "\\\"")}\"\n"
+    : ""
+  )
 }
 
 resource "random_uuid" "omni_account_id" {}
@@ -70,7 +82,7 @@ resource "proxmox_download_file" "ubuntu_lxc_img" {
 resource "proxmox_virtual_environment_container" "omni_container" {
   node_name    = var.proxmox.node_name
   vm_id        = var.container.vm_id
-  unprivileged = false
+  unprivileged = var.container.unprivileged
   lifecycle {
     ignore_changes = [features]
   }
@@ -143,7 +155,7 @@ resource "terraform_data" "update_proxmox_container_config" {
 
   provisioner "file" {
     source      = local.update_pm_script_path
-    destination = "/tmp/update_pm_container_${var.container.vm_id}.sh"
+    destination = "/root/.update_pm_container_${var.container.vm_id}.sh"
 
     connection {
       type     = "ssh"
@@ -156,9 +168,8 @@ resource "terraform_data" "update_proxmox_container_config" {
 
   provisioner "remote-exec" {
     inline = [
-      "chmod +x /tmp/update_pm_container_${var.container.vm_id}.sh",
-      "VM_ID=${var.container.vm_id} /tmp/update_pm_container_${var.container.vm_id}.sh",
-      "rm -f /tmp/update_pm_container_${var.container.vm_id}.sh",
+      "chmod 700 /root/.update_pm_container_${var.container.vm_id}.sh",
+      "VM_ID=${var.container.vm_id} UNPRIVILEGED=${var.container.unprivileged} /root/.update_pm_container_${var.container.vm_id}.sh",
     ]
 
     connection {
@@ -285,12 +296,25 @@ resource "terraform_data" "launch_omni" {
     proxmox_virtual_environment_container.omni_container.id,
     filesha256(local.launch_omni_script),
     sha256(local.omni_env_content),
+    sha256(local.omni_secret_env_content),
     join(",", [for f in sort(tolist(local.cert_files)) : filesha256("${local.certs_path}/${f}")]),
   ]
 
   provisioner "file" {
     content     = "${local.omni_env_content}\n"
     destination = "/etc/omni/omni.env"
+
+    connection {
+      type        = "ssh"
+      user        = "root"
+      private_key = tls_private_key.ubuntu_container_key.private_key_pem
+      host        = local.container_ip
+    }
+  }
+
+  provisioner "file" {
+    content     = local.omni_secret_env_content
+    destination = "/etc/omni/secret.env"
 
     connection {
       type        = "ssh"
@@ -315,6 +339,7 @@ resource "terraform_data" "launch_omni" {
   provisioner "remote-exec" {
     inline = [
       "chmod 600 /etc/omni/omni.env",
+      "chmod 600 /etc/omni/secret.env",
       "chmod 755 /usr/local/bin/launch-omni.sh",
       "/usr/local/bin/launch-omni.sh",
     ]
