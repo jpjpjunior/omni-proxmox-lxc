@@ -7,6 +7,7 @@ locals {
   generate_etcd_gpg_path = "${path.module}/scripts/generate-etcd-gpg.sh"
   update_pm_script_path  = "${path.module}/scripts/update_pm_container_config.sh"
   launch_omni_script     = "${path.module}/scripts/launch-omni.sh"
+  firewall_script        = "${path.module}/scripts/configure-firewall.sh"
 
   container_ip = split("/", var.container.ipv4_cidr)[0]
   api_url      = trimsuffix(var.omni_config.api_url, "/")
@@ -70,7 +71,9 @@ resource "proxmox_virtual_environment_container" "omni_container" {
   node_name    = var.proxmox.node_name
   vm_id        = var.container.vm_id
   unprivileged = false
-
+  lifecycle {
+    ignore_changes = [features]
+  }
   # NOTE: no "features" block here on purpose. Proxmox only lets the real
   # root@pam login (not API tokens) set feature flags on privileged
   # containers, so passing features { nesting = true } fails the API call
@@ -224,6 +227,47 @@ resource "terraform_data" "etcd_encryption_key_generate" {
 
   provisioner "remote-exec" {
     script = local.generate_etcd_gpg_path
+
+    connection {
+      type        = "ssh"
+      user        = "root"
+      private_key = tls_private_key.ubuntu_container_key.private_key_pem
+      host        = local.container_ip
+    }
+  }
+
+  depends_on = [terraform_data.prepare_container]
+}
+
+# In-container nftables firewall (see scripts/configure-firewall.sh):
+# input policy drop, SSH and the Omni service ports only reachable from
+# container.firewall_trusted_cidrs. Runs before Omni is launched so the
+# service is never briefly exposed on an unfiltered network.
+resource "terraform_data" "configure_omni_firewall" {
+  triggers_replace = [
+    proxmox_virtual_environment_container.omni_container.id,
+    filesha256(local.firewall_script),
+    tostring(var.container.firewall_enabled),
+    join(",", sort(var.container.firewall_trusted_cidrs)),
+  ]
+
+  provisioner "file" {
+    source      = local.firewall_script
+    destination = "/usr/local/bin/configure-firewall.sh"
+
+    connection {
+      type        = "ssh"
+      user        = "root"
+      private_key = tls_private_key.ubuntu_container_key.private_key_pem
+      host        = local.container_ip
+    }
+  }
+
+  provisioner "remote-exec" {
+    inline = [
+      "chmod 755 /usr/local/bin/configure-firewall.sh",
+      "FIREWALL_ENABLED=${var.container.firewall_enabled} TRUSTED_CIDRS='${join(" ", var.container.firewall_trusted_cidrs)}' /usr/local/bin/configure-firewall.sh",
+    ]
 
     connection {
       type        = "ssh"
