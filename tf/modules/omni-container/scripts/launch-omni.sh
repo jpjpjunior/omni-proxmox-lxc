@@ -16,6 +16,11 @@ if [ ! -f "${CERT_DIR}/chain.crt" ] || [ ! -f "${CERT_DIR}/tls.key" ]; then
   exit 1
 fi
 
+# Enforce strict key/cert permissions before anything reads them.
+chmod 700 "$CERT_DIR"
+chmod 644 "${CERT_DIR}/chain.crt"
+chmod 600 "${CERT_DIR}/tls.key"
+
 if [ ! -c /dev/net/tun ]; then
   echo "/dev/net/tun is missing inside LXC container" >&2
   exit 1
@@ -28,7 +33,7 @@ fi
 # instead of a cryptic "404 Not Found: {...}" from the omni service.
 if [ "$OMNI_AUTH_TYPE" = "oidc" ]; then
   DISCOVERY_URL="${OMNI_OIDC_PROVIDER_URL%/}/.well-known/openid-configuration"
-  if ! curl -fsS "$DISCOVERY_URL" -o /dev/null; then
+  if ! curl -fsSL --connect-timeout 10 --max-time 20 "$DISCOVERY_URL" -o /dev/null; then
     echo "ERROR: the OIDC provider discovery document is not reachable:" >&2
     echo "  $DISCOVERY_URL" >&2
     echo "omni_config.oidc_provider_url must be the provider's issuer URL WITHOUT" >&2
@@ -46,39 +51,69 @@ BASE_URL="https://github.com/siderolabs/omni/releases/download/v${OMNI_VERSION}"
 # requested version is already installed.
 INSTALLED_VERSION=""
 [ -f /var/lib/omni/.omni-version ] && INSTALLED_VERSION="$(cat /var/lib/omni/.omni-version)"
-## if [ ! -s "/var/lib/omni/omnictl/${variant}" ]; then
+
+# Verify a downloaded asset against the release sha256sum.txt. The awk
+# match also tolerates path-prefixed entries ("dist/omni-linux-amd64").
+verify_sha256() {
+  local checksums_file="$1"
+  local asset_name="$2"
+  local local_file="$3"
+  local expected
+  expected="$(awk -v f="$asset_name" '$2 == f || $2 ~ ("/" f "$") { print $1; exit }' "$checksums_file")"
+  if [ -z "$expected" ]; then
+    echo "ERROR: no SHA-256 entry found for ${asset_name} in sha256sum.txt" >&2
+    return 1
+  fi
+  printf '%s  %s\n' "$expected" "$local_file" | sha256sum -c - >/dev/null
+}
+
 if [ "$INSTALLED_VERSION" != "${OMNI_VERSION}" ]; then
   if systemctl is-active --quiet omni; then
     systemctl stop omni
   fi
 
-  echo "Downloading Omni v${OMNI_VERSION}..."
-  curl -fsSL "${BASE_URL}/omni-${OMNI_TARGET_PLATFORM}-${OMNI_ARCH}" -o "${OMNI_BIN}.tmp"
-  chmod 755 "${OMNI_BIN}.tmp"
-  mv "${OMNI_BIN}.tmp" "$OMNI_BIN"
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
 
-  echo "Downloading omnictl v${OMNI_VERSION}..."
-  curl -fsSL "${BASE_URL}/omnictl-${OMNI_TARGET_PLATFORM}-${OMNI_ARCH}" -o "${OMNICTL_BIN}.tmp"
-  chmod 755 "${OMNICTL_BIN}.tmp"
-  mv "${OMNICTL_BIN}.tmp" "$OMNICTL_BIN"
+  echo "Downloading Omni v${OMNI_VERSION} checksums..."
+  curl -fsSL --connect-timeout 10 --max-time 30 "${BASE_URL}/sha256sum.txt" -o "${TMP_DIR}/sha256sum.txt"
+
+  OMNI_ASSET="omni-${OMNI_TARGET_PLATFORM}-${OMNI_ARCH}"
+  echo "Downloading ${OMNI_ASSET} v${OMNI_VERSION}..."
+  curl -fsSL "${BASE_URL}/${OMNI_ASSET}" -o "${TMP_DIR}/${OMNI_ASSET}"
+  verify_sha256 "${TMP_DIR}/sha256sum.txt" "$OMNI_ASSET" "${TMP_DIR}/${OMNI_ASSET}" || exit 1
+  install -m 755 "${TMP_DIR}/${OMNI_ASSET}" "$OMNI_BIN"
 
   # Omni serves the omnictl download modal from ./omnictl/ relative to the
   # service WorkingDirectory (/var/lib/omni) and refuses to start when the
   # directory does not exist. Download the release binaries for all UI
-  # variants; each download is best-effort so a flaky mirror or a new
-  # platform asset can never block the launch.
+  # variants, verified against the same checksums file; each download is
+  # best-effort so a flaky mirror or a new platform asset can never block
+  # the launch.
   mkdir -p /var/lib/omni/omnictl
+  HOST_OMNICTL_ASSET="omnictl-${OMNI_TARGET_PLATFORM}-${OMNI_ARCH}"
+
   for variant in omnictl-darwin-amd64 omnictl-darwin-arm64 omnictl-linux-amd64 omnictl-linux-arm64 omnictl-windows-amd64.exe; do
-    if [ ! -s "/var/lib/omni/omnictl/${variant}" ]; then
-      echo "Downloading ${variant} v${OMNI_VERSION}..."
-      curl -fsSL "${BASE_URL}/${variant}" -o "/var/lib/omni/omnictl/${variant}.tmp" \
-        && mv "/var/lib/omni/omnictl/${variant}.tmp" "/var/lib/omni/omnictl/${variant}" \
-        || echo "WARNING: could not download ${variant}, the omnictl UI download for this variant will be unavailable" >&2
+    echo "Downloading ${variant} v${OMNI_VERSION}..."
+    if curl -fsSL "${BASE_URL}/${variant}" -o "${TMP_DIR}/${variant}" \
+      && verify_sha256 "${TMP_DIR}/sha256sum.txt" "$variant" "${TMP_DIR}/${variant}"; then
+      install -m 755 "${TMP_DIR}/${variant}" "/var/lib/omni/omnictl/${variant}"
+    else
+      echo "WARNING: failed to download or verify ${variant}; UI download for this variant will be unavailable" >&2
     fi
   done
-  rm -f /var/lib/omni/omnictl/*.tmp
+
+  # Reuse the verified host variant as the omnictl CLI instead of
+  # downloading it a second time. The host variant must exist and verify.
+  if [ ! -x "/var/lib/omni/omnictl/${HOST_OMNICTL_ASSET}" ]; then
+    echo "ERROR: required host CLI binary ${HOST_OMNICTL_ASSET} failed to download or verify" >&2
+    exit 1
+  fi
+  install -m 755 "/var/lib/omni/omnictl/${HOST_OMNICTL_ASSET}" "$OMNICTL_BIN"
 
   mkdir -p /var/lib/omni
+  # Written last: a failure anywhere above leaves the old stamp behind so
+  # the next run retries the download.
   echo "${OMNI_VERSION}" > /var/lib/omni/.omni-version
 
 else
@@ -116,7 +151,17 @@ StartLimitBurst=5
 Type=simple
 User=root
 WorkingDirectory=/var/lib/omni
+# omni.env is bash-quoted and only sourced by this script. The OIDC
+# client secret lives in a separate systemd-only file: systemd < v256
+# (Proxmox VE 8 ships 252) does not parse single quotes in
+# EnvironmentFile, so bash single-quoting there would deliver the quotes
+# into the secret. secret.env is written with systemd double-quote
+# escaping instead, and the leading "-" keeps Auth0 deployments
+# (no client secret) working.
 EnvironmentFile=${ENV_FILE}
+EnvironmentFile=-/etc/omni/secret.env
+UMask=0077
+LimitNOFILE=65536
 ExecStart=${OMNI_BIN} \\
   --account-id=${OMNI_ACCOUNT_ID} \\
   --name=${OMNI_NAME} \\
